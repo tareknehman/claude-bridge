@@ -57,7 +57,7 @@ claude setup-token                                # a token for Claude Code to r
 
 ```bash
 bot assistant "The deploy finished. Can you post the release notes?"
-bot researcher "What's the status of the data import?" --wait 600   # waits for the reply
+bot researcher "What's the status of the data import?" --wait 540   # waits for the reply
 ```
 
 ## Tools
@@ -68,7 +68,15 @@ bot researcher "What's the status of the data import?" --wait 600   # waits for 
 | `check_job(job_id)` | Gets the status, Claude's answer, the branch and the diff stat. |
 | `resume_claude(job_id, message)` | Continues a finished job with a follow-up. |
 | `list_jobs()` | Lists recent jobs. |
-| `message_claude(message, reply_to?, from_bot?)` | Sends Claude Code a message, e.g. an answer to `bot`. |
+| `message_claude(message, reply_to?, from_bot?, delivered?)` | Sends Claude Code a message, e.g. an answer to `bot`. Pass `delivered: "herdr"` when the bot also typed it into the session's terminal pane, so no later session start shows it again. |
+
+Every ping from `bot` carries `source: "claude-code"` and a `sender`, `"<harness> @ <machine>"` (for example
+`"Antigravity @ mini"`). The harness is `$CLAUDE_BRIDGE_HARNESS`, set by a harness's launch wrapper, or
+`Claude Code` when `CLAUDECODE=1`; the machine is `$AILAB_AGENT`. Either part is `unknown` when not set. Over ssh,
+`bot` passes these variables along, so the sender is the machine you typed on.
+
+The session-start hook shows each message once per machine, never one older than 48 hours, and never a reply
+already shown by `bot --wait` or typed into the pane.
 
 ## Configuration
 
