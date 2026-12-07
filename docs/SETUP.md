@@ -125,8 +125,8 @@ Tell your agent which Mac is the bridge Mac and where you saved the setup token.
 |---|---|
 | In Grok Bot, ask your main bot: "call list_jobs on claude-bridge" | `{"jobs": []}` |
 | Ask it: "delegate_to_claude repo=<name> mode=review task='List the top-level folders and what each is for'" | A job ID. `check_job` shows `succeeded` within a few minutes. |
-| `bot <mainbot> "Reply with message_claude: ping test" --wait 600` | `reply from <mainbot>: …` |
-| `bot <otherbot> "Say hi back with message_claude" --wait 1200` | The answer arrives, relayed by your main bot |
+| `bot <mainbot> "Reply with message_claude: ping test" --wait 540` | `reply from <mainbot>: …` |
+| `bot <otherbot> "Say hi back with message_claude" --wait 540` | The answer arrives, relayed by your main bot (or at the next session start if it takes longer) |
 
 ## Secret references
 
