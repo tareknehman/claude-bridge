@@ -68,12 +68,24 @@ bot researcher "What's the status of the data import?" --wait 540   # waits for 
 | `check_job(job_id)` | Gets the status, Claude's answer, the branch and the diff stat. |
 | `resume_claude(job_id, message)` | Continues a finished job with a follow-up. |
 | `list_jobs()` | Lists recent jobs. |
-| `message_claude(message, reply_to?, from_bot?, delivered?)` | Sends Claude Code a message, e.g. an answer to `bot`. Pass `delivered: "herdr"` when the bot also typed it into the session's terminal pane, so no later session start shows it again. |
+| `message_claude(message, reply_to?, from_bot?, delivered?)` | Sends Claude Code a message, e.g. an answer to `bot`. Pass `delivered: "herdr"` (typed into the session's pane) or `"t3"` (sent into its T3 thread), so no later session start shows it again. |
 
 Every ping from `bot` carries `source: "claude-code"` and a `sender`, `"<harness> @ <machine>"` (for example
 `"Antigravity @ mini"`). The harness is `$CLAUDE_BRIDGE_HARNESS`, set by a harness's launch wrapper, or
 `Claude Code` when `CLAUDECODE=1`; the machine is `$AILAB_AGENT`. Either part is `unknown` when not set. Over ssh,
 `bot` passes these variables along, so the sender is the machine you typed on.
+
+Each ping also says where the session runs, so the bot knows how to answer it:
+
+- `machine`: `$AILAB_AGENT` (or `unknown`).
+- `runtime`: `{"kind": "herdr", "pane": "<id>"}` when `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` are both set (reply
+  with `hc send`), else `{"kind": "t3", "thread": "<id>"}` from `T3CODE_THREAD_ID` (reply with `t3 thread send` on
+  that machine), else `{"kind": "terminal"}` (the inbox only). An id that is not a plain token is left out.
+- `main_runtime`: `t3` or `herdr`, the first word of the file the config's `runtime_switch_path` names: where new
+  work goes. A missing or unknown value reads as `herdr`; with no path configured the field is left out.
+
+Pass `delivered: "t3"` to `message_claude` when the bot also sent the reply into the session's T3 thread, as with
+`"herdr"` for a pane.
 
 The session-start hook shows each message once per machine, never one older than 48 hours, and never a reply
 already shown by `bot --wait` or typed into the pane.

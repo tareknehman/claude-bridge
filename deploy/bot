@@ -6,7 +6,9 @@
 # On the bridge Mac it runs locally. Elsewhere it uses ssh to the host named in
 # $CLAUDE_BRIDGE_SSH or ~/.config/claude-bridge/ssh-host (an ssh alias or user@host).
 # Each ping carries its sender ("<harness> @ <machine>"), read from CLAUDE_BRIDGE_HARNESS, CLAUDECODE and
-# AILAB_AGENT. Over ssh this script passes those three along, so the sender is this machine, not the bridge Mac.
+# AILAB_AGENT, and its runtime (Herdr pane or T3 thread), read from HC_TERMINAL_ID, HC_TERMINAL_SOCKET and
+# T3CODE_THREAD_ID. Over ssh this script passes all six along, so the ping names this machine and this session,
+# not the bridge Mac.
 PYPATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 if [ -f "$HOME/.config/claude-bridge/config.json" ]; then
   cd "$HOME/claude-bridge" && PATH="$PYPATH" exec python3 bridge.py send "$@"
@@ -15,6 +17,6 @@ host="${CLAUDE_BRIDGE_SSH:-$(cat "$HOME/.config/claude-bridge/ssh-host" 2>/dev/n
 [ -n "$host" ] || { echo "Set the bridge host: echo <ssh-alias> > ~/.config/claude-bridge/ssh-host" >&2; exit 1; }
 args=$(/usr/bin/python3 -c 'import shlex, sys; print(" ".join(shlex.quote(a) for a in sys.argv[1:]))' "$@")
 sender_env=$(/usr/bin/python3 -c 'import os, shlex
-print(" ".join("%s=%s" % (k, shlex.quote(os.environ.get(k, ""))) for k in ("CLAUDE_BRIDGE_HARNESS", "CLAUDECODE", "AILAB_AGENT")))')
+print(" ".join("%s=%s" % (k, shlex.quote(os.environ.get(k, ""))) for k in ("CLAUDE_BRIDGE_HARNESS", "CLAUDECODE", "AILAB_AGENT", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "T3CODE_THREAD_ID")))')
 exec ssh -o ConnectTimeout=5 -o ServerAliveInterval=30 "$host" \
   "cd ~/claude-bridge && $sender_env PATH=/opt/homebrew/bin:/usr/local/bin:\$PATH python3 bridge.py send $args"

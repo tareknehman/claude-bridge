@@ -47,7 +47,8 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": "FAIL" in 
 # session's (none of the sender variables set), with HOME at a fake bridge Mac home.
 FAKE_SSH = r'''#!/usr/bin/env python3
 import os, subprocess, sys
-env = {k: v for k, v in os.environ.items() if k not in ('CLAUDECODE', 'AILAB_AGENT', 'CLAUDE_BRIDGE_HARNESS')}
+env = {k: v for k, v in os.environ.items() if k not in ('CLAUDECODE', 'AILAB_AGENT', 'CLAUDE_BRIDGE_HARNESS',
+                                                         'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'T3CODE_THREAD_ID')}
 env['HOME'] = os.environ['FAKE_REMOTE_HOME']
 sys.exit(subprocess.run(['sh', '-c', sys.argv[-1]], env=env).returncode)
 '''
@@ -57,7 +58,7 @@ FAKE_REMOTE_BRIDGE = r'''import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location('real_bridge', os.environ['REAL_BRIDGE'])
 real = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(real)
-print(json.dumps({'sender': real.sender_from_env(), 'argv': sys.argv[1:]}))
+print(json.dumps({'sender': real.sender_from_env(), 'runtime': real.runtime_from_env(), 'argv': sys.argv[1:]}))
 '''
 
 
@@ -335,7 +336,7 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(err)
         self.assertIn('delivered', out['error'])
         schema = next(t for t in bridge.TOOLS if t['name'] == 'message_claude')['inputSchema']
-        self.assertEqual(schema['properties']['delivered']['enum'], ['inbox', 'herdr'])
+        self.assertEqual(schema['properties']['delivered']['enum'], ['inbox', 'herdr', 't3'])
 
     def test_ping_carries_sender_and_keeps_source(self):
         env = {'CLAUDE_BRIDGE_HARNESS': 'Antigravity', 'AILAB_AGENT': 'mini', 'CLAUDECODE': ''}
@@ -368,7 +369,8 @@ class BridgeTests(unittest.TestCase):
         client = self.root / 'client-home'
         (client / '.config' / 'claude-bridge').mkdir(parents=True)
         (client / '.config' / 'claude-bridge' / 'ssh-host').write_text('mac-mini\n')
-        env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_BRIDGE_HARNESS', 'CLAUDE_BRIDGE_SSH')}
+        env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_BRIDGE_HARNESS', 'CLAUDE_BRIDGE_SSH',
+                                                                'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'T3CODE_THREAD_ID')}
         env.update(HOME=str(client), PATH=f'{fakebin}:{os.environ["PATH"]}', CLAUDECODE='1', AILAB_AGENT='desktop',
                    FAKE_REMOTE_HOME=str(remote), REAL_BRIDGE=bridge.__file__)
         bot = Path(bridge.__file__).parent / 'deploy' / 'bot'
@@ -380,7 +382,75 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 got = json.loads(r.stdout)
                 self.assertEqual(got['sender'], want)
+                self.assertEqual(got['runtime'], {'kind': 'terminal'})
                 self.assertEqual(got['argv'], ['send', 'helper', "it's done", '--wait', '540'])
+        # The session's runtime crosses ssh too, so a MacBook ping names the MacBook's pane or thread.
+        for extra, want in (({'T3CODE_THREAD_ID': 'mcp:abc-123'}, {'kind': 't3', 'thread': 'mcp:abc-123'}),
+                            ({'HC_TERMINAL_ID': 't2x', 'HC_TERMINAL_SOCKET': '/tmp/hc.sock'},
+                             {'kind': 'herdr', 'pane': 't2x'})):
+            with self.subTest(want=want):
+                r = subprocess.run(['sh', str(bot), 'helper', 'hi'], env=dict(env, **extra), capture_output=True,
+                                   text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(json.loads(r.stdout)['runtime'], want)
+
+    # --- runtime stamp: which machine and runtime a ping comes from, and which runtime is main
+
+    def test_runtime_from_env(self):
+        cases = [({'HC_TERMINAL_ID': 't2x', 'HC_TERMINAL_SOCKET': '/tmp/hc.sock'}, {'kind': 'herdr', 'pane': 't2x'}),
+                 # Herdr wins when both are set: the pane is where a typed reply lands.
+                 ({'HC_TERMINAL_ID': 't2x', 'HC_TERMINAL_SOCKET': '/s', 'T3CODE_THREAD_ID': 'mcp:1'},
+                  {'kind': 'herdr', 'pane': 't2x'}),
+                 # A pane id without its socket is not a Herdr pane.
+                 ({'HC_TERMINAL_ID': 't2x', 'T3CODE_THREAD_ID': 'mcp:981841c6-6fdb'},
+                  {'kind': 't3', 'thread': 'mcp:981841c6-6fdb'}),
+                 ({'HC_TERMINAL_ID': '', 'HC_TERMINAL_SOCKET': '', 'T3CODE_THREAD_ID': ''}, {'kind': 'terminal'}),
+                 ({}, {'kind': 'terminal'}),
+                 # Odd ids are dropped, the kind stays.
+                 ({'T3CODE_THREAD_ID': 'x\n\x1b[31m'}, {'kind': 't3'}),
+                 ({'HC_TERMINAL_ID': 'a b', 'HC_TERMINAL_SOCKET': '/s'}, {'kind': 'herdr'}),
+                 ({'T3CODE_THREAD_ID': 'y' * 81}, {'kind': 't3'})]
+        for env, want in cases:
+            with self.subTest(env=env):
+                self.assertEqual(bridge.runtime_from_env(env), want)
+
+    def test_main_runtime_reads_the_switch(self):
+        switch = self.root / 'runtime'
+        self.assertIsNone(bridge.main_runtime({'runtime_switch_path': ''}))
+        self.assertIsNone(bridge.main_runtime({}))
+        for text, want in (('t3\n', 't3'), ('herdr\n', 'herdr'), ('  t3  # main since Dec\n', 't3'),
+                           ('T3\n', 'herdr'), ('', 'herdr'), ('slack\n', 'herdr')):
+            with self.subTest(text=text):
+                switch.write_text(text)
+                self.assertEqual(bridge.main_runtime({'runtime_switch_path': str(switch)}), want)
+        switch.unlink()
+        self.assertEqual(bridge.main_runtime({'runtime_switch_path': str(switch)}), 'herdr')
+
+    def test_ping_carries_machine_runtime_and_main_runtime(self):
+        switch = self.root / 'runtime'
+        switch.write_text('t3\n')
+        env = {'CLAUDECODE': '1', 'AILAB_AGENT': 'mini', 'T3CODE_THREAD_ID': 'mcp:abc', 'CLAUDE_BRIDGE_HARNESS': '',
+               'HC_TERMINAL_ID': '', 'HC_TERMINAL_SOCKET': ''}
+        with mock.patch.dict(os.environ, env):
+            bridge.send_to_bot(dict(self.cfg, runtime_switch_path=str(switch)), self.b.read_secret, 'mainbot', 'hi')
+            body = Hook.calls[-1]['body']
+            self.assertEqual((body['sender'], body['machine']), ('Claude Code @ mini', 'mini'))
+            self.assertEqual(body['runtime'], {'kind': 't3', 'thread': 'mcp:abc'})
+            self.assertEqual(body['main_runtime'], 't3')
+            # No switch configured: no main_runtime, the rest unchanged.
+            bridge.send_to_bot(self.cfg, self.b.read_secret, 'mainbot', 'hi')
+            self.assertNotIn('main_runtime', Hook.calls[-1]['body'])
+            self.assertEqual(Hook.calls[-1]['body']['source'], 'claude-code')
+
+    def test_reply_sent_into_the_t3_thread_never_shows_in_the_hook(self):
+        err, out = self.call('message_claude', message='sent to the thread', reply_to='p2', from_bot='helper',
+                             delivered='t3')
+        self.assertFalse(err, out)
+        self.assertEqual(out['delivered'], 't3')
+        inbox = Path(self.cfg['state_dir']) / 'inbox' / 'claude-code.jsonl'
+        records = [json.loads(line) for line in inbox.read_text().splitlines()]
+        self.assertEqual((records[1]['consumed'], records[1]['via']), (out['message_id'], 't3'))
+        self.assertEqual(bridge.wait_reply(self.cfg, 'p2', timeout=0)['message'], 'sent to the thread')
 
     def test_resume_inherits_and_raises_the_hop(self):
         _, s = self.call('delegate_to_claude', repo='demo', task='first', hop=1)

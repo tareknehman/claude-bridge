@@ -28,5 +28,6 @@
   "max_turns": 40,
   "job_timeout_s": 1800,
   "max_jobs_per_hour": 6,
-  "max_hops": 3
+  "max_hops": 3,
+  "runtime_switch_path": ""
 }
