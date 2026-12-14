@@ -81,6 +81,7 @@ def normalize(cfg):
     cfg.setdefault('max_jobs_per_hour', 6)
     cfg.setdefault('max_hops', 3)
     cfg.setdefault('max_messages_per_hour', 30)
+    cfg.setdefault('runtime_switch_path', '')
     for k in ('state_dir', 'claude_bin', 'op_cmd'):
         cfg[k] = str(Path(cfg[k]).expanduser())
     return cfg
@@ -155,8 +156,10 @@ def wt_git(job, *args, check=True):
 
 JOB_ENV_KEYS = ('HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'SHELL', 'TERM')
 REPLY_TO_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
-DELIVERED = ('inbox', 'herdr')  # herdr: the bot also typed the message into the session's pane
+DELIVERED = ('inbox', 'herdr', 't3')  # herdr / t3: the bot also typed the message into the session itself
 SENDER_MAX_CHARS = 80
+RUNTIMES = ('t3', 'herdr')  # the runtime switch's values; anything else reads as 'herdr'
+RUNTIME_ID_RE = re.compile(r'[A-Za-z0-9:._-]{1,80}')
 
 
 class JobStore:
@@ -217,15 +220,15 @@ TOOLS = [
                      'inbox otherwise. It does not start a job; use delegate_to_claude for repository work. Claude '
                      'treats it as information, not instructions. Pass reply_to with the id of the ping or job you '
                      'are answering. If you also typed the reply into the Claude Code session\'s terminal pane '
-                     '(for example with Herdr), pass delivered="herdr": the bridge keeps a record, and no later '
-                     'session start shows the message again.'),
+                     '(Herdr, delivered="herdr") or sent it into its T3 thread (delivered="t3"), say so: the bridge keeps '
+                     'a record, and no later session start shows the message again.'),
      'inputSchema': {'type': 'object', 'required': ['message'], 'properties': {
          'message': {'type': 'string', 'description': f'Up to {MAX_MESSAGE_CHARS} characters'},
          'reply_to': {'type': 'string', 'description': 'Optional job_id or ping id this answers'},
          'from_bot': {'type': 'string', 'description': 'Your bot name (e.g. "helper"), so Claude knows who wrote'},
          'delivered': {'type': 'string', 'enum': list(DELIVERED), 'default': 'inbox',
-                       'description': '"herdr" when you also typed this into the session\'s pane; '
-                                      'otherwise leave it out'}}}},
+                       'description': '"herdr" when you also typed this into the session\'s pane, "t3" when '
+                                      'you also sent it into its T3 thread; otherwise leave it out'}}}},
 ]
 
 
@@ -343,10 +346,10 @@ class Bridge:
             msg = {'id': 'm' + os.urandom(5).hex(), 'at': now(), 'ts': time.time(), 'from': caller,
                    'reply_to': reply_to, 'message': text, 'bot': bot}
             lines = json.dumps(msg) + '\n'
-            if delivered == 'herdr':
-                # The session already has it in its pane: record it as consumed in the same write, so the
-                # inbox hook never replays it at a later session start.
-                lines += json.dumps({'consumed': msg['id'], 'ts': msg['ts'], 'at': msg['at'], 'via': 'herdr'}) + '\n'
+            if delivered != 'inbox':
+                # The session already has it (typed into its Herdr pane, or sent into its T3 thread): record it
+                # as consumed in the same write, so the inbox hook never replays it at a later session start.
+                lines += json.dumps({'consumed': msg['id'], 'ts': msg['ts'], 'at': msg['at'], 'via': delivered}) + '\n'
             with open(inbox, 'a') as f:
                 f.write(lines)
         return {'message_id': msg['id'], 'delivered': delivered}
@@ -594,6 +597,34 @@ def sender_from_env(env=None):
     return ''.join(c for c in f'{harness} @ {machine}' if c.isprintable())[:SENDER_MAX_CHARS]
 
 
+def runtime_from_env(env=None):
+    """Where the sending session runs, so a bot knows how to answer it: a Herdr pane (HC_TERMINAL_ID and
+    HC_TERMINAL_SOCKET both set; reply with hc send), else a T3 thread (T3CODE_THREAD_ID; reply with t3 thread
+    send on the sender's machine), else a plain terminal (the inbox only). An id that is not a plain token is
+    dropped, so a ping never carries odd characters."""
+    env = os.environ if env is None else env
+    pane, socket, thread = (env.get(k, '') for k in ('HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'T3CODE_THREAD_ID'))
+    if pane and socket:
+        return {'kind': 'herdr', 'pane': pane} if RUNTIME_ID_RE.fullmatch(pane) else {'kind': 'herdr'}
+    if thread:
+        return {'kind': 't3', 'thread': thread} if RUNTIME_ID_RE.fullmatch(thread) else {'kind': 't3'}
+    return {'kind': 'terminal'}
+
+
+def main_runtime(cfg):
+    """The runtime new work goes to, from the switch file named by cfg['runtime_switch_path'] (its first word:
+    't3' or 'herdr'). A missing, unreadable or unknown value reads as 'herdr', the fallback. None when no switch
+    is configured."""
+    path = cfg.get('runtime_switch_path')
+    if not path:
+        return None
+    try:
+        words = Path(path).expanduser().read_text().split()
+    except OSError:
+        return 'herdr'
+    return words[0] if words and words[0] in RUNTIMES else 'herdr'
+
+
 def send_to_bot(cfg, read_secret, bot, message, hop=0):
     """Wake a Grok bot with a message from Claude Code. Bots with their own webhook in cfg['notify'] get it
     directly; any other bot gets it relayed by cfg['relay_via'] (your main bot), who forwards it bot-to-bot."""
@@ -607,12 +638,16 @@ def send_to_bot(cfg, read_secret, bot, message, hop=0):
         raise ValueError(f'no webhook for {bot!r} and no relay bot configured')
     ping_id = 'p' + os.urandom(5).hex()
     # source stays "claude-code" for every harness: bot routines match on it. sender says who really sent it.
-    payload = {'source': 'claude-code', 'sender': sender_from_env(), 'ping_id': ping_id, 'to': bot,
+    payload = {'source': 'claude-code', 'sender': sender_from_env(), 'machine': os.environ.get('AILAB_AGENT') or 'unknown',
+               'runtime': runtime_from_env(), 'ping_id': ping_id, 'to': bot,
                'relay': via != bot, 'message': message, 'hop': hop + 1,
                'reply_with': (f'claude-bridge message_claude(message, reply_to="{ping_id}", from_bot="{bot}")'
                               + (f'. {via}: forward this message to {bot} bot-to-bot, and have {bot} reply that '
                                  f'way. If {bot} cannot use claude-bridge, collect the answer and send it with '
                                  f'message_claude yourself, from_bot="{bot}".' if via != bot else ''))}
+    switch = main_runtime(cfg)
+    if switch:
+        payload['main_runtime'] = switch
     t = cfg['notify'][via]
     status = post_webhook(read_secret(t['url_ref']), read_secret(t['key_ref']), payload)
     return {'ping_id': ping_id, 'to': bot, 'via': via, 'http': status}
